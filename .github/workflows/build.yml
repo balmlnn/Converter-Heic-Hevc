@@ -182,7 +182,9 @@ jobs:
           import android.net.Uri
           import android.os.Bundle
           import android.os.Environment
+          import android.provider.DocumentsContract
           import android.provider.MediaStore
+          import android.provider.OpenableColumns
           import android.util.Base64
           import android.view.WindowManager
           import android.webkit.JavascriptInterface
@@ -201,6 +203,8 @@ jobs:
           import java.io.OutputStream
           import java.util.UUID
           import java.util.concurrent.ConcurrentHashMap
+          import org.json.JSONArray
+          import org.json.JSONObject
 
           class MainActivity : AppCompatActivity() {
 
@@ -212,12 +216,58 @@ jobs:
               private lateinit var webView: WebView
               private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
+              private val pickedUris = ConcurrentHashMap<String, Pair<Uri, String>>()
+
               private val chooserLauncher =
                   registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-                      val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-                      filePathCallback?.onReceiveValue(uris)
+                      // Kita tangani sendiri semua berkas terpilih (tidak lewat WebView) agar daftar langsung muncul semua
+                      filePathCallback?.onReceiveValue(null)
                       filePathCallback = null
+                      handlePicked(result.resultCode, result.data)
                   }
+
+              private fun handlePicked(resultCode: Int, data: Intent?) {
+                  if (resultCode != RESULT_OK || data == null) return
+                  val uris = ArrayList<Uri>()
+                  val clip = data.clipData
+                  if (clip != null) {
+                      for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { uris.add(it) }
+                  }
+                  if (uris.isEmpty()) data.data?.let { uris.add(it) }
+                  if (uris.isEmpty()) return
+
+                  val arr = JSONArray()
+                  for (u in uris) {
+                      var name: String? = null
+                      var size = 0L
+                      var lm = 0L
+                      try {
+                          contentResolver.query(u, null, null, null, null)?.use { c ->
+                              if (c.moveToFirst()) {
+                                  val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                  val si = c.getColumnIndex(OpenableColumns.SIZE)
+                                  val li = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                                  if (ni >= 0) name = c.getString(ni)
+                                  if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                                  if (li >= 0 && !c.isNull(li)) lm = c.getLong(li)
+                              }
+                          }
+                      } catch (_: Exception) {}
+                      val mime = contentResolver.getType(u) ?: ""
+                      val id = UUID.randomUUID().toString()
+                      pickedUris[id] = Pair(u, mime)
+                      arr.put(
+                          JSONObject()
+                              .put("id", id)
+                              .put("name", name ?: (u.lastPathSegment ?: "berkas"))
+                              .put("size", size)
+                              .put("lm", lm)
+                              .put("type", mime)
+                      )
+                  }
+                  val js = "window.__nativeFiles(" + JSONObject.quote(arr.toString()) + ")"
+                  webView.evaluateJavascript(js, null)
+              }
 
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -244,6 +294,18 @@ jobs:
                           view: WebView, request: WebResourceRequest
                       ): WebResourceResponse? {
                           val url = request.url
+                          if (url.host == HOST && url.path?.startsWith("/content/") == true) {
+                              val entry = pickedUris[url.path!!.removePrefix("/content/")]
+                              return try {
+                                  val stream = contentResolver.openInputStream(entry!!.first)!!
+                                  WebResourceResponse(
+                                      entry.second.ifEmpty { "application/octet-stream" }, null, 200, "OK",
+                                      mapOf("Cache-Control" to "no-store"), stream
+                                  )
+                              } catch (e: Exception) {
+                                  WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                              }
+                          }
                           if (url.host == HOST && url.path?.startsWith("/assets/") == true) {
                               val path = url.path!!.removePrefix("/assets/")
                               return try {
@@ -443,21 +505,55 @@ jobs:
 
               function triggerDownloadWeb(url, filename) {""")
 
-          # 4) Setelah memilih berkas (sekali pilih banyak), langsung mulai konversi otomatis
+          # 4) Berkas yang dipilih hanya masuk antrean; konversi dimulai manual
           rep("function addFiles(fileList) {", "function addFilesBase(fileList) {")
           rep("async function hydrateNativeThumbnails(items) {",
           r"""function addFiles(fileList) {
                 addFilesBase(fileList);
-                if (window.AndroidBridge) {
-                  setTimeout(() => {
-                    if (!state.isConverting && getActiveItems().some((i) => i.status === 'queued')) {
-                      startBatchConversion();
-                    }
-                  }, 400);
+              }
+
+              // ---- Berkas dari pemilih native Android: daftar langsung muncul, isi dibaca saat dikonversi ----
+              const __liveFiles = [];
+              async function ensureRealFile(item) {
+                const f = item.file;
+                if (!f || !f.__stub) return;
+                const resp = await fetch(f.__url);
+                if (!resp.ok) throw new Error('Gagal membaca berkas dari penyimpanan');
+                const blob = await resp.blob();
+                item._stub = f;
+                item.file = new File([blob], f.name, { type: f.type || blob.type, lastModified: f.lastModified });
+                __liveFiles.push(item);
+                // lepaskan berkas lama dari memori agar ratusan foto tidak memenuhi RAM
+                let guard = __liveFiles.length;
+                while (__liveFiles.length > 4 && guard-- > 0) {
+                  const o = __liveFiles.shift();
+                  if (o._stub && o.status !== 'converting' && o !== item) o.file = o._stub;
+                  else __liveFiles.push(o);
                 }
               }
 
-              async function hydrateNativeThumbnails(items) {""")
+              window.__nativeFiles = function (json) {
+                const list = JSON.parse(json);
+                const stubs = list.map((o) => ({
+                  __stub: true,
+                  __url: '/content/' + o.id,
+                  name: o.name,
+                  size: o.size,
+                  type: o.type || '',
+                  lastModified: o.lm || 0
+                }));
+                addFiles(stubs);
+              };
+
+              async function hydrateNativeThumbnails(items) {
+                items = items.filter((i) => !(i.file && i.file.__stub));""")
+
+          rep("async function hydrateVideoThumbnails(items) {",
+              "async function hydrateVideoThumbnails(items) {\n      items = items.filter((i) => !(i.file && i.file.__stub));")
+          rep("async convertSingle(item, settings) {",
+              "async convertSingle(item, settings) {\n        await ensureRealFile(item);")
+          rep("async convertSingle(item, settings, onProgress, onEngineStatus, cancelToken) {",
+              "async convertSingle(item, settings, onProgress, onEngineStatus, cancelToken) {\n        await ensureRealFile(item);")
 
           # 5) "Unduh Semua": di Android simpan tiap berkas langsung (tanpa ZIP)
           rep("""      if (completed.length === 1) {
@@ -486,7 +582,6 @@ jobs:
           rep("'Menyiapkan ZIP...'", "(window.AndroidBridge ? 'Menyimpan berkas...' : 'Menyiapkan ZIP...')")
           rep("`Unduh Semua (${m.completedCount} ZIP)`", "`Unduh Semua (${m.completedCount} ${window.AndroidBridge ? 'berkas' : 'ZIP'})`")
 
-          dst.write_text
           dst.write_text(h, encoding="utf-8")
           print("OK ->", dst)
           EOF_11
