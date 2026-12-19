@@ -274,13 +274,20 @@ jobs:
                       ): Boolean {
                           filePathCallback?.onReceiveValue(null)
                           filePathCallback = callback
-                          val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                          val wantsVideo = params.acceptTypes.any { it.contains("video") || it.contains("mp4") }
+                          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                               addCategory(Intent.CATEGORY_OPENABLE)
-                              type = "*/*" // HEIC/HEVC kerap tidak punya MIME standar, jadi jangan difilter
+                              type = "*/*"
+                              // Multi-pilih: tap lama / "Pilih semua" di pemilih berkas sistem
                               putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                              putExtra(
+                                  Intent.EXTRA_MIME_TYPES,
+                                  if (wantsVideo) arrayOf("video/*", "application/octet-stream")
+                                  else arrayOf("image/*", "application/octet-stream")
+                              )
                           }
                           return try {
-                              chooserLauncher.launch(Intent.createChooser(intent, "Pilih berkas"))
+                              chooserLauncher.launch(intent)
                               true
                           } catch (e: Exception) {
                               filePathCallback = null
@@ -354,16 +361,14 @@ jobs:
                   }
 
                   @JavascriptInterface
-                  fun finish(id: String) {
-                      val s = sessions.remove(id) ?: return
-                      try {
+                  fun finish(id: String): Boolean {
+                      val s = sessions.remove(id) ?: return false
+                      return try {
                           s.out.flush(); s.out.close()
                           val v = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                           contentResolver.update(s.uri, v, null, null)
-                          runOnUiThread { Toast.makeText(this@MainActivity, "Tersimpan di folder Download", Toast.LENGTH_SHORT).show() }
-                      } catch (e: Exception) {
-                          runOnUiThread { Toast.makeText(this@MainActivity, "Gagal menyimpan berkas", Toast.LENGTH_SHORT).show() }
-                      }
+                          true
+                      } catch (e: Exception) { false }
                   }
               }
           }
@@ -423,12 +428,14 @@ jobs:
                   });
                   B.chunk(id, b64);
                 }
-                B.finish(id);
+                if (!B.finish(id)) throw new Error('finish gagal');
               }
 
               function triggerDownload(url, filename) {
                 if (window.AndroidBridge) {
-                  sendToAndroid(url, filename).catch(() => showSnackbar('Gagal menyimpan berkas.'));
+                  sendToAndroid(url, filename)
+                    .then(() => showSnackbar('Tersimpan di folder Download'))
+                    .catch(() => showSnackbar('Gagal menyimpan berkas.'));
                   return;
                 }
                 triggerDownloadWeb(url, filename);
@@ -436,6 +443,50 @@ jobs:
 
               function triggerDownloadWeb(url, filename) {""")
 
+          # 4) Setelah memilih berkas (sekali pilih banyak), langsung mulai konversi otomatis
+          rep("function addFiles(fileList) {", "function addFilesBase(fileList) {")
+          rep("async function hydrateNativeThumbnails(items) {",
+          r"""function addFiles(fileList) {
+                addFilesBase(fileList);
+                if (window.AndroidBridge) {
+                  setTimeout(() => {
+                    if (!state.isConverting && getActiveItems().some((i) => i.status === 'queued')) {
+                      startBatchConversion();
+                    }
+                  }, 400);
+                }
+              }
+
+              async function hydrateNativeThumbnails(items) {""")
+
+          # 5) "Unduh Semua": di Android simpan tiap berkas langsung (tanpa ZIP)
+          rep("""      if (completed.length === 1) {
+                  triggerDownload(completed[0].outputUrl, completed[0].outputName);
+                  return;
+                }""",
+          r"""      if (window.AndroidBridge) {
+                  state.isZipping = true;
+                  render();
+                  let ok = 0;
+                  for (const it of completed) {
+                    try { await sendToAndroid(it.outputUrl, it.outputName); ok += 1; } catch (_) {}
+                  }
+                  state.isZipping = false;
+                  render();
+                  showSnackbar(ok === completed.length
+                    ? `${ok} berkas tersimpan di folder Download`
+                    : `${ok} dari ${completed.length} berkas tersimpan`);
+                  return;
+                }
+
+                if (completed.length === 1) {
+                  triggerDownload(completed[0].outputUrl, completed[0].outputName);
+                  return;
+                }""")
+          rep("'Menyiapkan ZIP...'", "(window.AndroidBridge ? 'Menyimpan berkas...' : 'Menyiapkan ZIP...')")
+          rep("`Unduh Semua (${m.completedCount} ZIP)`", "`Unduh Semua (${m.completedCount} ${window.AndroidBridge ? 'berkas' : 'ZIP'})`")
+
+          dst.write_text
           dst.write_text(h, encoding="utf-8")
           print("OK ->", dst)
           EOF_11
